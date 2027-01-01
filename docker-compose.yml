@@ -1,0 +1,139 @@
+services:
+  source-db:
+    image: postgres:16-alpine
+    container_name: syncdeck-source-pg
+    environment:
+      POSTGRES_DB: syncdeck_source
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: secret
+    ports:
+      - "5433:5432"
+    volumes:
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - source_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d syncdeck_source"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Optional MySQL 8.4 source profile: docker compose --profile mysql up
+  source-mysql:
+    profiles: ["mysql"]
+    image: mysql:8.4
+    container_name: syncdeck-source-mysql
+    environment:
+      MYSQL_DATABASE: syncdeck_source
+      MYSQL_ROOT_PASSWORD: secret
+      MYSQL_USER: syncdeck_readonly
+      MYSQL_PASSWORD: readonly_pass
+    ports:
+      - "3307:3306"
+    volumes:
+      - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - source_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-psecret"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  gateway:
+    build:
+      context: .
+      dockerfile: docker/gateway/Dockerfile
+    container_name: syncdeck-gateway
+    depends_on:
+      source-db:
+        condition: service_healthy
+    environment:
+      APP_NAME: "SyncDeck Gateway"
+      APP_ENV: local
+      APP_URL: http://localhost:8081
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /app/database/database.sqlite
+      GATEWAY_SOURCE_CONNECTION: source_readonly
+      SOURCE_DB_DRIVER: pgsql
+      SOURCE_DB_HOST: source-db
+      SOURCE_DB_PORT: 5432
+      SOURCE_DB_DATABASE: syncdeck_source
+      SOURCE_DB_USERNAME: syncdeck_readonly
+      SOURCE_DB_PASSWORD: readonly_pass
+      GATEWAY_TOKEN: syncdeck-demo-token
+      GATEWAY_ALLOWED_IPS: "*"
+      GATEWAY_REPLAY_ENABLED: "false"
+    ports:
+      - "8081:8081"
+    volumes:
+      - gateway_state:/app/database
+
+  sync-center:
+    build:
+      context: .
+      dockerfile: docker/sync-center/Dockerfile
+    container_name: syncdeck-center
+    depends_on:
+      - gateway
+    environment:
+      APP_NAME: "SyncDeck"
+      APP_ENV: local
+      APP_URL: http://localhost:8090
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /app/database/database.sqlite
+      SYNC_SOURCE_DRIVER: gateway
+      GATEWAY_BASE_URL: http://gateway:8081
+      GATEWAY_TOKEN: syncdeck-demo-token
+      TARGET_API_BASE_URL: mock
+      SYNC_AUTH_ENABLED: "true"
+      SYNC_AUTH_NAME: "SyncDeck Operator"
+      SYNC_AUTH_USERNAME: admin
+      SYNC_AUTH_EMAIL: admin@syncdeck.local
+      SYNC_AUTH_PASSWORD: syncdeck-demo
+      SYNC_SCHEDULE_MODE: scheduled
+      SYNC_SCHEDULE_CRON: "*/15 * * * *"
+      SYNC_DEMO_TABLES_ENABLED: "false"
+      SYNC_DEMO_SIMULATOR_ENABLED: "true"
+      DEMO_SOURCE_WRITE_DRIVER: pgsql
+      DEMO_SOURCE_WRITE_HOST: source-db
+      DEMO_SOURCE_WRITE_PORT: 5432
+      DEMO_SOURCE_WRITE_DATABASE: syncdeck_source
+      DEMO_SOURCE_WRITE_USERNAME: postgres
+      DEMO_SOURCE_WRITE_PASSWORD: secret
+      QUEUE_CONNECTION: database
+      SYNC_USE_LARAVEL_QUEUE: "true"
+      SYNC_TRIGGER_MODE: queue
+    ports:
+      - "8090:8090"
+    volumes:
+      - sync_center_state:/app/database
+
+  sync-worker:
+    build:
+      context: .
+      dockerfile: docker/sync-center/Dockerfile
+    container_name: syncdeck-worker
+    depends_on:
+      - sync-center
+    command: ["sh", "-c", "sleep 5 && php artisan queue:work --sleep=2 --tries=1 --timeout=0"]
+    environment:
+      APP_NAME: "SyncDeck"
+      APP_ENV: local
+      APP_URL: http://sync-center:8090
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /app/database/database.sqlite
+      SYNC_SOURCE_DRIVER: gateway
+      GATEWAY_BASE_URL: http://gateway:8081
+      GATEWAY_TOKEN: syncdeck-demo-token
+      TARGET_API_BASE_URL: mock
+      SYNC_DEMO_TABLES_ENABLED: "false"
+      QUEUE_CONNECTION: database
+      SYNC_USE_LARAVEL_QUEUE: "true"
+      SYNC_TRIGGER_MODE: queue
+    volumes:
+      - sync_center_state:/app/database
+
+volumes:
+  source_pg_data:
+  source_mysql_data:
+  gateway_state:
+  sync_center_state:
